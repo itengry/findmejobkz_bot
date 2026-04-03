@@ -1,0 +1,31 @@
+# Секреты — НИКОГДА не коммитить
+credentials.json
+token.json
+
+# Локальные файлы состояния
+seen_ids.json
+linkedin_pending.json
+
+# Логи
+*.log
+launchd_*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# Mac
+.DS_Store
+
+# Локальные скрипты и инструкции (не нужны в облаке)
+run.sh
+start.bat
+com.jobsearch.yerke.plist
+MAC_AUTOSTART.md
+SETUP.md
+START.md
+setup_secrets.sh
+tracker.html
+app.py

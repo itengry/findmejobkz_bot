@@ -1,0 +1,49 @@
+name: Job Search — Yerke
+
+on:
+  schedule:
+    # Каждые 2 часа (UTC). Время в Алматы = UTC+5, значит запуски в 05:00, 07:00, 09:00... по Алматы.
+    - cron: '0 */2 * * *'
+  # Ручной запуск из вкладки Actions на GitHub
+  workflow_dispatch:
+    inputs:
+      reset:
+        description: 'Очистить таблицу и найти всё заново (--reset)'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  search:
+    name: Поиск вакансий
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout кода
+        uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+
+      - name: Восстановление Google credentials
+        run: |
+          echo "${{ secrets.GOOGLE_CREDENTIALS_B64 }}" | base64 -d > credentials.json
+          echo "${{ secrets.GOOGLE_TOKEN_B64 }}"       | base64 -d > token.json
+
+      - name: Запуск поиска
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.reset }}" = "true" ]; then
+            python fetch_jobs.py --reset
+          else
+            python fetch_jobs.py
+          fi
