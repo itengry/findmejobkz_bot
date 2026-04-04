@@ -41,6 +41,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_EVENT_NAME:  ${{ github.event_name }}
         run: |
           if [ "${{ github.event.inputs.reset }}" = "true" ]; then
             python fetch_jobs.py --reset

@@ -605,7 +605,8 @@ def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool):
         return
 
     now = datetime.now()
-    if now.hour % 6 != 0:
+    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    if not is_manual and now.hour % 6 != 0:
         return
 
     hh_str = _tg_escape(str(hh_new))
