@@ -548,34 +548,20 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
 
 # ─── Telegram уведомление ─────────────────────────────────────────────────────
 
-def notify_telegram(new_rows: list):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    if not new_rows:
-        return
+def _tg_escape(text: str) -> str:
+    """Экранирует спецсимволы для MarkdownV2."""
+    return re.sub(r"[_*\[\]()~`>#+=|{}.!-]", lambda m: "\\" + m.group(), text)
 
-    lines = [f"🔍 *Новые вакансии для Ерке* — {len(new_rows)} шт\\.\n"]
-    for row in new_rows[:10]:
-        title    = re.sub(r"[_*\[\]()~`>#+=|{}.!-]", lambda m: "\\" + m.group(), row[2])
-        company  = re.sub(r"[_*\[\]()~`>#+=|{}.!-]", lambda m: "\\" + m.group(), row[3])
-        location = row[4]
-        fmt      = row[5]
-        url      = row[10]
-        lines.append(
-            f"💼 [{title}]({url})\n   _{company}_ · {location}" +
-            (f" · {fmt}" if fmt else "")
-        )
 
-    if len(new_rows) > 10:
-        lines.append(f"\n_\\.\\.\\. и ещё {len(new_rows) - 10}_")
-
+def _tg_send(text: str):
+    """Отправляет сообщение в Telegram."""
     try:
         resp = requests.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
             json={
-                "chat_id": TELEGRAM_CHAT_ID,
-                "text": "\n".join(lines),
-                "parse_mode": "MarkdownV2",
+                "chat_id":                  TELEGRAM_CHAT_ID,
+                "text":                     text,
+                "parse_mode":               "MarkdownV2",
                 "disable_web_page_preview": True,
             },
             timeout=10,
@@ -584,6 +570,66 @@ def notify_telegram(new_rows: list):
             print(f"  ⚠️  Telegram {resp.status_code}: {resp.text[:200]}")
     except Exception as e:
         print(f"  ⚠️  Telegram: {e}")
+
+
+def notify_telegram(new_rows: list):
+    """Уведомление о новых вакансиях."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    if not new_rows:
+        return
+
+    lines = [f"🔍 *Новые вакансии для Ерке* — {len(new_rows)} шт\\.\n"]
+    for row in new_rows[:10]:
+        title    = _tg_escape(row[2])
+        company  = _tg_escape(row[3])
+        location = row[4]
+        fmt      = row[5]
+        url      = row[10]
+        lines.append(
+            f"💼 [{title}]({url})\n   _{company}_ · {location}" +
+            (f" · {fmt}" if fmt else "")
+        )
+    if len(new_rows) > 10:
+        lines.append(f"\n_\\.\\.\\. и ещё {len(new_rows) - 10}_")
+
+    _tg_send("\n".join(lines))
+
+
+def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool):
+    """
+    Статус-отчёт каждые 6 часов — даже если новых вакансий нет.
+    Отправляется когда текущий час кратен 6 (0:00, 6:00, 12:00, 18:00).
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+
+    now = datetime.now()
+    if now.hour % 6 != 0:
+        return
+
+    hh_str = _tg_escape(str(hh_new))
+    li_str = _tg_escape(str(li_new))
+    total_str = _tg_escape(str(total))
+    time_str = _tg_escape(now.strftime("%d.%m %H:%M"))
+    li_status = "✅" if li_ok else "⚠️ недоступен"
+
+    if hh_new == 0 and li_new == 0:
+        text = (
+            f"📊 *Статус* — {time_str}\n"
+            f"Новых вакансий нет\\.\n"
+            f"В базе: *{total_str}* вак\\. \\| "
+            f"LinkedIn: {li_status}"
+        )
+    else:
+        text = (
+            f"📊 *Статус* — {time_str}\n"
+            f"HH\\.kz: \\+{hh_str} \\| LinkedIn: \\+{li_str}\n"
+            f"Всего в базе: *{total_str}* вак\\. \\| "
+            f"LinkedIn API: {li_status}"
+        )
+
+    _tg_send(text)
 
 # ─── Основная функция ─────────────────────────────────────────────────────────
 
@@ -608,7 +654,13 @@ def main():
     print(f"  HH.kz новых: {len(hh_rows)}")
 
     print("  LinkedIn (из Gmail)...")
-    li_rows = fetch_linkedin_from_gmail(creds, existing_ids)
+    li_ok = True
+    try:
+        li_rows = fetch_linkedin_from_gmail(creds, existing_ids)
+    except Exception as e:
+        print(f"  ⚠️  LinkedIn ошибка: {e}")
+        li_rows = []
+        li_ok = False
     print(f"  LinkedIn новых: {len(li_rows)}")
 
     all_new = hh_rows + li_rows
@@ -618,8 +670,6 @@ def main():
         ws.append_rows(all_new, value_input_option="USER_ENTERED")
         print(f"  ✅ Добавлено в таблицу: {len(all_new)}")
         notify_telegram(all_new)
-    else:
-        print("  ℹ️  Новых вакансий нет.")
 
     save_seen_ids(existing_ids)
 
@@ -627,6 +677,9 @@ def main():
     print(f"\n  📊 Таблица: {sheet_url}")
     print(f"  Всего строк: {total}")
     print(f"{'─'*58}\n")
+
+    # Статус-отчёт каждые 6 часов (в 00:xx, 06:xx, 12:xx, 18:xx)
+    status_telegram(total, len(hh_rows), len(li_rows), li_ok)
 
 
 if __name__ == "__main__":
