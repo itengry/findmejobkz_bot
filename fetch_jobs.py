@@ -27,7 +27,8 @@ import gspread
 
 # ─── Флаги ────────────────────────────────────────────────────────────────────
 
-RESET_SHEET = "--reset" in sys.argv
+RESET_SHEET   = "--reset"  in sys.argv
+STATUS_ONLY   = "--status" in sys.argv   # только статус-отчёт, без поиска
 
 # ─── Telegram уведомления ─────────────────────────────────────────────────────
 # Читаем из переменных окружения (GitHub Actions Secrets),
@@ -605,9 +606,6 @@ def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool):
         return
 
     now = datetime.now()
-    is_manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    if not is_manual and now.hour % 6 != 0:
-        return
 
     hh_str = _tg_escape(str(hh_new))
     li_str = _tg_escape(str(li_new))
@@ -639,6 +637,8 @@ def main():
     print(f"  Job Search Fetcher — {datetime.now():%Y-%m-%d %H:%M}")
     if RESET_SHEET:
         print("  ⚠️  Режим сброса: таблица будет очищена")
+    if STATUS_ONLY:
+        print("  ℹ️  Режим: только статус-отчёт")
     print(f"{'─'*58}")
 
     print("  Подключение к Google...")
@@ -646,6 +646,15 @@ def main():
     sh, ws = get_sheet(gc)
     sheet_url = f"https://docs.google.com/spreadsheets/d/{sh.id}"
 
+    # ── Режим только статуса ──────────────────────────────────────
+    if STATUS_ONLY:
+        total = len(ws.get_all_values()) - 1
+        print(f"  Всего строк: {total}")
+        status_telegram(total, 0, 0, True)
+        print(f"{'─'*58}\n")
+        return
+
+    # ── Обычный поиск ─────────────────────────────────────────────
     print("  Загружаем список уже известных вакансий...")
     existing_ids = load_seen_ids(ws)
     print(f"  Уже в базе: {len(existing_ids)}")
@@ -678,9 +687,6 @@ def main():
     print(f"\n  📊 Таблица: {sheet_url}")
     print(f"  Всего строк: {total}")
     print(f"{'─'*58}\n")
-
-    # Статус-отчёт каждые 6 часов (в 00:xx, 06:xx, 12:xx, 18:xx)
-    status_telegram(total, len(hh_rows), len(li_rows), li_ok)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,35 @@
+name: Статус — Yerke
+
+on:
+  schedule:
+    # 4 раза в день в 01:00, 07:00, 13:00, 19:00 UTC = 06:00, 12:00, 18:00, 00:00 Алматы
+    - cron: '0 1,7,13,19 * * *'
+  workflow_dispatch:
+
+jobs:
+  status:
+    name: Статус-отчёт
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Установка зависимостей
+        run: pip install -r requirements.txt
+
+      - name: Восстановление Google credentials
+        run: |
+          echo "${{ secrets.GOOGLE_CREDENTIALS_B64 }}" | base64 -d > credentials.json
+          echo "${{ secrets.GOOGLE_TOKEN_B64 }}"       | base64 -d > token.json
+
+      - name: Отправить статус в Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python fetch_jobs.py --status
