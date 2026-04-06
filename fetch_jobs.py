@@ -40,7 +40,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get(
 )
 TELEGRAM_CHAT_ID = os.environ.get(
     "TELEGRAM_CHAT_ID",
-    "986699"
+    "-5094096054"
 )
 
 # ─── Поисковые запросы ────────────────────────────────────────────────────────
