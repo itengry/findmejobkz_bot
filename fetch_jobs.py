@@ -293,6 +293,32 @@ def save_seen_ids(ids: set):
     with open(IDS_FILE, "w") as f:
         json.dump(list(ids), f)
 
+# ─── Фильтр зарплаты ─────────────────────────────────────────────────────────
+
+MIN_SALARY_KZT = 800_000
+MIN_SALARY_USD = 1_600
+
+def salary_too_low(sal) -> bool:
+    """
+    Возвращает True если зарплата указана И она ниже порога.
+    Если зарплата не указана — возвращает False (показываем вакансию).
+    Сравниваем по верхней границе (to), если нижней нет; иначе по нижней (from).
+    """
+    if not sal:
+        return False
+    cur = sal.get("currency", "").upper()
+    # Берём наибольшее из указанных значений: если есть "до", значит компания
+    # готова платить минимум столько — это и есть ориентир.
+    value = sal.get("to") or sal.get("from")
+    if not value:
+        return False
+    if cur == "KZT":
+        return value < MIN_SALARY_KZT
+    if cur == "USD":
+        return value < MIN_SALARY_USD
+    # Другие валюты (EUR, RUB и т.д.) — не фильтруем
+    return False
+
 # ─── Форматирование зарплаты ──────────────────────────────────────────────────
 
 def fmt_salary(sal) -> str:
@@ -393,6 +419,9 @@ def fetch_hh(existing_ids: set) -> list:
                         location = fmt_location(item)
 
                         if not is_relevant(title, company, snippet, location):
+                            continue
+
+                        if salary_too_low(item.get("salary")):
                             continue
 
                         new_rows.append({
