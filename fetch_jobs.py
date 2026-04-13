@@ -597,7 +597,7 @@ def notify_telegram(new_rows: list):
     _tg_send("\n".join(lines))
 
 
-def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool):
+def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool, sheet_url: str = ""):
     """
     Статус-отчёт каждые 6 часов — даже если новых вакансий нет.
     Отправляется когда текущий час кратен 6 (0:00, 6:00, 12:00, 18:00).
@@ -613,18 +613,24 @@ def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool):
     time_str = _tg_escape(now.strftime("%d.%m %H:%M"))
     li_status = "✅" if li_ok else "⚠️ недоступен"
 
+    # Ссылка на таблицу — вшита в слово "базе"
+    if sheet_url:
+        base_link = f"[базе]({sheet_url})"
+    else:
+        base_link = "базе"
+
     if hh_new == 0 and li_new == 0:
         text = (
             f"📊 *Статус* — {time_str}\n"
             f"Новых вакансий нет\\.\n"
-            f"В базе: *{total_str}* вак\\. \\| "
+            f"В {base_link}: *{total_str}* вак\\. \\| "
             f"LinkedIn: {li_status}"
         )
     else:
         text = (
             f"📊 *Статус* — {time_str}\n"
             f"HH\\.kz: \\+{hh_str} \\| LinkedIn: \\+{li_str}\n"
-            f"Всего в базе: *{total_str}* вак\\. \\| "
+            f"Всего в {base_link}: *{total_str}* вак\\. \\| "
             f"LinkedIn API: {li_status}"
         )
 
@@ -650,7 +656,7 @@ def main():
     if STATUS_ONLY:
         total = len(ws.get_all_values()) - 1
         print(f"  Всего строк: {total}")
-        status_telegram(total, 0, 0, True)
+        status_telegram(total, 0, 0, True, sheet_url)
         print(f"{'─'*58}\n")
         return
 
