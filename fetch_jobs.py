@@ -103,6 +103,8 @@ BI_PATTERN = re.compile(r'\bBI\b', re.IGNORECASE)
 # ─── Blocklist: нерелевантные должности ───────────────────────────────────────
 
 EXCLUDE_TITLE_KEYWORDS = [
+    # BI Group — строительная компания Казахстана, не имеет отношения к BI-аналитике
+    "bi group",
     "qa ", "qa-", " qa", "tester", "тестировщик", "тестирование",
     "quality assurance", "qa engineer", "qa analyst",
     "системный аналитик", "system analyst",
