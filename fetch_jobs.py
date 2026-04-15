@@ -463,17 +463,23 @@ def _get_email_html(msg: dict) -> str:
 
 def _parse_linkedin_html(html: str) -> list:
     """Парсит HTML письма LinkedIn Job Alert, возвращает список вакансий."""
+    from urllib.parse import unquote
+
     soup = BeautifulSoup(html, "html.parser")
     jobs = []
     seen = set()
 
+    # Ловим ID вакансии в любой форме:
+    #   linkedin.com/jobs/view/123
+    #   linkedin.com/comm/jobs/view/123
+    #   URL-encoded внутри click-трекеров: linkedin.com%2Fjobs%2Fview%2F123
     job_url_re = re.compile(
-        r"https?://(?:www\.)?linkedin\.com/(?:comm/)?jobs/view/(\d+)",
+        r"linkedin\.com(?:/|%2F)(?:comm(?:/|%2F))?jobs(?:/|%2F)view(?:/|%2F)(\d+)",
         re.IGNORECASE,
     )
 
     for a in soup.find_all("a", href=True):
-        href = a["href"]
+        href = unquote(a["href"])  # декодируем %2F и прочее
         m = job_url_re.search(href)
         if not m:
             continue
@@ -484,7 +490,9 @@ def _parse_linkedin_html(html: str) -> list:
         seen.add(job_id)
 
         title = a.get_text(separator=" ", strip=True)
-        if not title or len(title) < 4:
+        # Игнорируем короткие/служебные ссылки ("View job", "Apply", иконки)
+        bad_titles = {"view job", "apply", "see more", "view", "unsubscribe"}
+        if not title or len(title) < 4 or title.lower() in bad_titles:
             continue
 
         # Ищем компанию и локацию в соседних элементах
@@ -545,6 +553,8 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
     raw_jobs: list[dict] = []
     seen_jids: set = set()
 
+    html_count = 0
+    debug_dumped = False
     for ref in messages:
         try:
             msg = service.users().messages().get(
@@ -553,6 +563,23 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
             html = _get_email_html(msg)
             if not html:
                 continue
+            html_count += 1
+
+            # Дампим первые 10 href'ов из первого письма с HTML, чтобы понять формат
+            if not debug_dumped:
+                debug_dumped = True
+                try:
+                    dbg_soup = BeautifulSoup(html, "html.parser")
+                    hrefs = [a.get("href", "") for a in dbg_soup.find_all("a", href=True)]
+                    print(f"    🐛 Письмо с HTML, всего <a>: {len(hrefs)}")
+                    for i, h in enumerate(hrefs[:10]):
+                        print(f"    🐛 href[{i}]: {h[:200]}")
+                    # Также ищем упоминания 'jobs/view' в сыром HTML
+                    raw_hits = re.findall(r"jobs[/%]2?[Ff]?view[/%]2?[Ff]?\d+", html)[:5]
+                    print(f"    🐛 Сырые упоминания jobs/view: {raw_hits}")
+                except Exception as de:
+                    print(f"    🐛 debug dump error: {de}")
+
             for job in _parse_linkedin_html(html):
                 if job["id"] not in seen_jids:
                     seen_jids.add(job["id"])
@@ -560,6 +587,7 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
         except Exception as e:
             print(f"  ⚠️  Gmail письмо {ref['id']}: {e}")
 
+    print(f"    📨 Писем с HTML телом: {html_count}")
     print(f"    📬 Распарсено вакансий из писем: {len(raw_jobs)}")
 
     new_rows = []
