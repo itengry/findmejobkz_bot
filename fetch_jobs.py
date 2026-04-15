@@ -524,15 +524,8 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
         print(f"  ⚠️  Gmail API недоступен: {e}")
         return []
 
-    # LinkedIn отправляет job-алерты с нескольких адресов — ловим все варианты
-    gmail_query = (
-        "(from:jobs-noreply@linkedin.com OR "
-        "from:jobalerts-noreply@linkedin.com OR "
-        "from:jobs-listings@linkedin.com OR "
-        "from:@linkedin.com) "
-        "(subject:job OR subject:вакан OR subject:работ OR subject:new) "
-        "newer_than:25h"
-    )
+    # LinkedIn отправляет job-алерты с разных адресов — ловим всё от домена
+    gmail_query = "from:linkedin.com newer_than:2d"
     try:
         result = service.users().messages().list(
             userId="me",
