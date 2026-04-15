@@ -466,38 +466,81 @@ def _parse_linkedin_html(html: str) -> list:
     from urllib.parse import unquote
 
     soup = BeautifulSoup(html, "html.parser")
-    jobs = []
-    seen = set()
 
-    # Ловим ID вакансии в любой форме:
-    #   linkedin.com/jobs/view/123
-    #   linkedin.com/comm/jobs/view/123
-    #   URL-encoded внутри click-трекеров: linkedin.com%2Fjobs%2Fview%2F123
+    # Ловим ID вакансии в любой форме (в т.ч. URL-encoded внутри трекеров)
     job_url_re = re.compile(
         r"linkedin\.com(?:/|%2F)(?:comm(?:/|%2F))?jobs(?:/|%2F)view(?:/|%2F)(\d+)",
         re.IGNORECASE,
     )
 
+    bad_titles = {
+        "view job", "apply", "see more", "view", "unsubscribe",
+        "see all jobs", "see all", "view all", "показать ещё",
+        "все вакансии", "откликнуться", "смотреть",
+    }
+
+    # Собираем все анкоры, группируя по job_id
+    by_id: dict = {}  # job_id -> {title, anchor}
     for a in soup.find_all("a", href=True):
-        href = unquote(a["href"])  # декодируем %2F и прочее
+        href = unquote(a["href"])
         m = job_url_re.search(href)
         if not m:
             continue
-
         job_id = f"li_{m.group(1)}"
-        if job_id in seen:
-            continue
-        seen.add(job_id)
+        raw_id = m.group(1)
 
-        title = a.get_text(separator=" ", strip=True)
-        # Игнорируем короткие/служебные ссылки ("View job", "Apply", иконки)
-        bad_titles = {"view job", "apply", "see more", "view", "unsubscribe"}
-        if not title or len(title) < 4 or title.lower() in bad_titles:
+        text = a.get_text(separator=" ", strip=True)
+
+        # Отбираем лучший title: самый длинный, непустой, не служебный
+        existing = by_id.get(job_id)
+        is_better = False
+        if existing is None:
+            is_better = True
+        else:
+            cur_bad = (not text) or text.lower() in bad_titles
+            old_bad = (not existing["title"]) or existing["title"].lower() in bad_titles
+            if old_bad and not cur_bad:
+                is_better = True
+            elif (not cur_bad) and len(text) > len(existing["title"]):
+                is_better = True
+
+        if is_better:
+            by_id[job_id] = {"title": text, "anchor": a, "raw_id": raw_id}
+
+    jobs = []
+    for job_id, data in by_id.items():
+        title = data["title"]
+        anchor = data["anchor"]
+        raw_id = data["raw_id"]
+
+        # Если всё что нашлось — это служебная кнопка, пытаемся достать
+        # нормальный заголовок из ближайшего <img alt="..."> или родителя
+        if not title or title.lower() in bad_titles:
+            container = anchor.parent
+            found = ""
+            for _ in range(5):
+                if container is None:
+                    break
+                # Сначала ищем <img alt>
+                img = container.find("img", alt=True)
+                if img and img.get("alt", "").strip():
+                    found = img["alt"].strip()
+                    break
+                # Затем текст контейнера
+                txt = container.get_text(separator=" ", strip=True)
+                if txt and len(txt) > 4:
+                    found = txt[:200]
+                    break
+                container = container.parent
+            if found:
+                title = found
+
+        if not title:
             continue
 
-        # Ищем компанию и локацию в соседних элементах
+        # Ищем компанию и локацию в окружении
         company = location = ""
-        container = a.parent
+        container = anchor.parent
         for _ in range(5):
             if container is None:
                 break
@@ -518,7 +561,7 @@ def _parse_linkedin_html(html: str) -> list:
             "title":    title,
             "company":  company,
             "location": location,
-            "url":      f"https://www.linkedin.com/jobs/view/{m.group(1)}",
+            "url":      f"https://www.linkedin.com/jobs/view/{raw_id}",
         })
 
     return jobs
