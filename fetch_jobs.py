@@ -524,17 +524,27 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
         print(f"  ⚠️  Gmail API недоступен: {e}")
         return []
 
+    # LinkedIn отправляет job-алерты с нескольких адресов — ловим все варианты
+    gmail_query = (
+        "(from:jobs-noreply@linkedin.com OR "
+        "from:jobalerts-noreply@linkedin.com OR "
+        "from:jobs-listings@linkedin.com OR "
+        "from:@linkedin.com) "
+        "(subject:job OR subject:вакан OR subject:работ OR subject:new) "
+        "newer_than:25h"
+    )
     try:
         result = service.users().messages().list(
             userId="me",
-            q="from:jobs-noreply@linkedin.com newer_than:25h",
-            maxResults=30,
+            q=gmail_query,
+            maxResults=50,
         ).execute()
     except Exception as e:
         print(f"  ⚠️  Gmail поиск не удался: {e}")
         return []
 
     messages = result.get("messages", [])
+    print(f"    📧 Найдено писем от LinkedIn: {len(messages)}")
     if not messages:
         return []
 
@@ -557,12 +567,18 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
         except Exception as e:
             print(f"  ⚠️  Gmail письмо {ref['id']}: {e}")
 
+    print(f"    📬 Распарсено вакансий из писем: {len(raw_jobs)}")
+
     new_rows = []
+    filtered_out = 0
+    already_seen = 0
     for job in raw_jobs:
         jid = job["id"]
         if jid in existing_ids:
+            already_seen += 1
             continue
         if not is_relevant(job["title"], job["company"], "", job["location"]):
+            filtered_out += 1
             existing_ids.add(jid)
             continue
         existing_ids.add(jid)
@@ -574,6 +590,10 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
                 "🔵 Новая", "", "", job["url"], jid,
             ]
         })
+
+    print(f"    🔎 Диагностика LinkedIn: "
+          f"уже в базе={already_seen}, отфильтровано={filtered_out}, "
+          f"новых={len(new_rows)}")
 
     new_rows.sort(key=lambda x: x["priority"])
     return [r["row"] for r in new_rows]
