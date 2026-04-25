@@ -105,6 +105,8 @@ BI_PATTERN = re.compile(r'\bBI\b', re.IGNORECASE)
 EXCLUDE_TITLE_KEYWORDS = [
     # BI Group — строительная компания Казахстана, не имеет отношения к BI-аналитике
     "bi group",
+    # BI Education — образовательная компания, не название должности
+    "bi education",
     "qa ", "qa-", " qa", "tester", "тестировщик", "тестирование",
     "quality assurance", "qa engineer", "qa analyst",
     "системный аналитик", "system analyst",
@@ -300,6 +302,40 @@ def save_seen_ids(ids: set):
 MIN_SALARY_KZT = 800_000
 MIN_SALARY_USD = 1_600
 
+def parse_salary_text(text: str):
+    """
+    Парсит текст зарплаты с hh.kz обратно в dict-формат, который
+    раньше отдавал API: {'from': int|None, 'to': int|None, 'currency': str}.
+    Поддерживает форматы: 'от 500 000 ₸', 'до 1 500 000 ₸',
+    '500 000 – 1 500 000 ₸', '$2,000 – $3,500', '' (нет зарплаты).
+    """
+    if not text:
+        return None
+    t = text.replace(" ", " ").replace(" ", " ").strip()
+    tl = t.lower()
+    cur = ""
+    if "₸" in t or "тенге" in tl:
+        cur = "KZT"
+    elif "$" in t or "usd" in tl:
+        cur = "USD"
+    elif "€" in t or "eur" in tl:
+        cur = "EUR"
+    elif "₽" in t or "руб" in tl:
+        cur = "RUB"
+    nums = [int(s.replace(" ", "").replace(",", ""))
+            for s in re.findall(r"[\d][\d  ,]*\d|\d", t)
+            if s.replace(" ", "").replace(",", "").isdigit()]
+    if not nums:
+        return None
+    if "от" in tl and "до" not in tl:
+        return {"from": nums[0], "to": None, "currency": cur}
+    if "до" in tl and "от" not in tl:
+        return {"from": None, "to": nums[0], "currency": cur}
+    if len(nums) >= 2:
+        return {"from": nums[0], "to": nums[1], "currency": cur}
+    return {"from": nums[0], "to": nums[0], "currency": cur}
+
+
 def salary_too_low(sal) -> bool:
     """
     Возвращает True если зарплата указана И она ниже порога.
@@ -373,18 +409,37 @@ def fmt_location(item) -> str:
     return area_name
 
 # ─── Парсинг HH.kz ────────────────────────────────────────────────────────────
+# С 15.12.2025 HH прекратили публичный API для соискателей и поставили
+# api.hh.ru за DDoS-Guard. Зато hh.kz/search/vacancy остаётся доступным
+# через обычный nginx и отдаёт SSR-HTML, который мы и парсим.
+
+HH_BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9",
+    "Accept-Language": "ru,en;q=0.9",
+}
+
+
+def _hh_card_field(card, qa_pattern: str) -> str:
+    """Достаёт текст из элемента с data-qa, матчащим pattern."""
+    if not card:
+        return ""
+    el = card.find(attrs={"data-qa": re.compile(qa_pattern)})
+    return el.get_text(strip=True) if el else ""
+
 
 def fetch_hh(existing_ids: set) -> list:
-    headers_http = {"User-Agent": "JobTracker/1.0 (yerke.salmurza@gmail.com)"}
     new_rows = []
     today = datetime.now().strftime("%Y-%m-%d")
+    logged_status_codes: set = set()
 
     for area in HH_AREAS:
         for query in SEARCH_QUERIES:
-            for page in range(5):
+            for page in range(3):  # 3 страницы по 50 = до 150 на запрос
                 params = {
                     "text": query, "area": area["id"],
-                    "per_page": 20, "page": page,
+                    "page": page, "items_on_page": 50,
                     "search_field": "name", "order_by": "publication_time",
                 }
                 if area["remote_only"]:
@@ -392,54 +447,73 @@ def fetch_hh(existing_ids: set) -> list:
 
                 try:
                     r = requests.get(
-                        "https://api.hh.ru/vacancies",
-                        params=params, headers=headers_http, timeout=12,
+                        "https://hh.kz/search/vacancy",
+                        params=params, headers=HH_BROWSER_HEADERS,
+                        timeout=15, allow_redirects=True,
                     )
-                    if r.status_code in (404, 400):
-                        break
                     if r.status_code != 200:
+                        if r.status_code not in logged_status_codes:
+                            logged_status_codes.add(r.status_code)
+                            server = r.headers.get("server", "?")
+                            print(f"    ⚠️  hh.kz вернул {r.status_code} (server={server})")
                         break
 
-                    items = r.json().get("items", [])
-                    if not items:
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    title_links = soup.select('a[data-qa="serp-item__title"]')
+                    if not title_links:
                         break
 
-                    for item in items:
-                        jid = f"hh_{item['id']}"
+                    for a in title_links:
+                        url_v = (a.get("href") or "").split("?")[0]
+                        m = re.search(r"/vacancy/(\d+)", url_v)
+                        if not m:
+                            continue
+                        jid = f"hh_{m.group(1)}"
                         if jid in existing_ids:
                             continue
 
-                        title   = item.get("name", "")
-                        company = item.get("employer", {}).get("name", "")
-                        snippet_raw = item.get("snippet") or {}
-                        snippet = re.sub(r"<[^>]+>", "", (
-                            snippet_raw.get("requirement", "")
-                            or snippet_raw.get("responsibility", "") or ""
-                        ))
+                        title = a.get_text(strip=True)
+                        # Поднимаемся к карточке вакансии (родитель с data-qa="vacancy-serp__vacancy"
+                        # или контейнером magritte-card). Если не найдём — берём ближайший <article>/<div>.
+                        card = a
+                        for _ in range(8):
+                            if card is None:
+                                break
+                            parent = card.parent
+                            if parent is None:
+                                break
+                            qa = parent.get("data-qa", "") if hasattr(parent, "get") else ""
+                            if "vacancy-serp__vacancy" in str(qa):
+                                card = parent
+                                break
+                            card = parent
+
+                        company = _hh_card_field(card, r"vacancy-serp__vacancy-employer|serp-item__employer")
+                        location = _hh_card_field(card, r"vacancy-serp__vacancy-address|serp-item__address")
+                        salary_text = _hh_card_field(card, r"^vacancy-serp__compensation$|^serp-item__compensation$")
+                        salary = parse_salary_text(salary_text)
 
                         existing_ids.add(jid)
-                        location = fmt_location(item)
 
-                        if not is_relevant(title, company, snippet, location):
+                        if not is_relevant(title, company, "", location):
                             continue
-
-                        if salary_too_low(item.get("salary")):
+                        if salary_too_low(salary):
                             continue
 
                         new_rows.append({
                             "priority": city_priority(location),
                             "row": [
                                 today, "HH.kz", title, company, location,
-                                fmt_work_format(item), fmt_salary(item.get("salary")),
+                                "", fmt_salary(salary),
                                 "🔵 Новая", "", "",
-                                item.get("alternate_url", ""), jid,
+                                url_v, jid,
                             ]
                         })
 
-                    time.sleep(0.35)
+                    time.sleep(0.5)
 
                 except Exception as e:
-                    print(f"    ⚠️  HH ({query} / {area['name']} / стр.{page}): {e}")
+                    print(f"    ⚠️  hh.kz ({query} / {area['name']} / стр.{page}): {e}")
 
     new_rows.sort(key=lambda x: x["priority"])
     return [r["row"] for r in new_rows]
@@ -697,58 +771,131 @@ def notify_telegram(new_rows: list):
 
     lines = [f"🔍 *Новые вакансии для Ерке* — {len(new_rows)} шт\\.\n"]
     for row in new_rows[:10]:
+        # Все текстовые поля обязательно экранируем — иначе одиночный
+        # '_' или '(' в названии вакансии/локации валит весь Telegram-запрос.
         title    = _tg_escape(row[2])
         company  = _tg_escape(row[3])
-        location = row[4]
-        fmt      = row[5]
-        url      = row[10]
+        location = _tg_escape(row[4])
+        fmt      = _tg_escape(row[5]) if row[5] else ""
+        # В URL внутри [...](URL) экранируем только закрывающую скобку
+        url      = (row[10] or "").replace(")", "\\)")
         lines.append(
             f"💼 [{title}]({url})\n   _{company}_ · {location}" +
             (f" · {fmt}" if fmt else "")
         )
     if len(new_rows) > 10:
-        lines.append(f"\n_\\.\\.\\. и ещё {len(new_rows) - 10}_")
+        lines.append(f"\n_\\.\\.\\. и ещё {_tg_escape(str(len(new_rows) - 10))}_")
 
     _tg_send("\n".join(lines))
 
 
-def status_telegram(total: int, hh_new: int, li_new: int, li_ok: bool, sheet_url: str = ""):
+def _probe_hh() -> dict:
     """
-    Статус-отчёт каждые 6 часов — даже если новых вакансий нет.
-    Отправляется когда текущий час кратен 6 (0:00, 6:00, 12:00, 18:00).
+    Пробный запрос к hh.kz/search/vacancy. Раньше дёргали api.hh.ru,
+    но он закрыт за DDoS-Guard с весны 2026. Веб-страница доступна.
+    Возвращает {ok, code, detail}.
+    """
+    try:
+        r = requests.get(
+            "https://hh.kz/search/vacancy",
+            params={"text": "Data Analyst", "area": 40, "items_on_page": 5},
+            headers=HH_BROWSER_HEADERS, timeout=12, allow_redirects=True,
+        )
+    except Exception as e:
+        return {"ok": False, "code": "NET", "detail": str(e)[:80]}
+    if r.status_code != 200:
+        server = r.headers.get("server", "")
+        marker = f" via {server}" if server else ""
+        return {"ok": False, "code": str(r.status_code), "detail": f"blocked{marker}"}
+    # Считаем количество SERP-карточек, чтобы убедиться что страница рабочая, а не заглушка
+    try:
+        soup = BeautifulSoup(r.text, "html.parser")
+        n = len(soup.select('a[data-qa="serp-item__title"]'))
+    except Exception:
+        n = -1
+    return {"ok": True, "code": "200", "detail": f"items={n}"}
+
+
+def _probe_gmail(creds) -> dict:
+    """Проверка Gmail-токена + счётчик LinkedIn-алёртов за 48ч."""
+    try:
+        service = build("gmail", "v1", credentials=creds)
+        service.users().getProfile(userId="me").execute()
+    except Exception as e:
+        msg = str(e)
+        if "invalid_grant" in msg or "RefreshError" in msg:
+            return {"ok": False, "code": "TOKEN", "detail": "истёк, нужен новый token.json", "linkedin_count": None}
+        return {"ok": False, "code": "ERR", "detail": str(e)[:80], "linkedin_count": None}
+
+    li_count = None
+    try:
+        result = service.users().messages().list(
+            userId="me", q="from:linkedin.com newer_than:2d", maxResults=50,
+        ).execute()
+        li_count = len(result.get("messages", []))
+    except Exception as e:
+        return {"ok": True, "code": "200", "detail": "профиль ok, поиск писем упал",
+                "linkedin_count": None, "li_error": str(e)[:60]}
+    return {"ok": True, "code": "200", "detail": "ok", "linkedin_count": li_count}
+
+
+def _last_sheet_date(ws) -> str:
+    """Возвращает максимальную дату из колонки A (без заголовка)."""
+    try:
+        col_a = ws.col_values(1)[1:]  # без заголовка
+        dates = [d for d in col_a if d and re.match(r"^\d{4}-\d{2}-\d{2}$", d)]
+        return max(dates) if dates else "—"
+    except Exception:
+        return "?"
+
+
+def status_telegram(total: int, sheet_url: str, hh: dict, gmail: dict, last_date: str):
+    """
+    Health-check статус: реально проверяет HH API, Gmail-токен,
+    наличие LinkedIn-алёртов и свежесть таблицы.
     """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
 
-    now = datetime.now()
+    e = _tg_escape
+    now_str = e(datetime.now().strftime("%d.%m %H:%M"))
+    base_link = f"[таблице]({sheet_url})" if sheet_url else "таблице"
 
-    hh_str = _tg_escape(str(hh_new))
-    li_str = _tg_escape(str(li_new))
-    total_str = _tg_escape(str(total))
-    time_str = _tg_escape(now.strftime("%d.%m %H:%M"))
-    li_status = "✅" if li_ok else "⚠️ недоступен"
-
-    # Ссылка на таблицу — вшита в слово "базе"
-    if sheet_url:
-        base_link = f"[базе]({sheet_url})"
+    # ── HH строка
+    if hh["ok"]:
+        hh_line = f"HH API: ✅ 200 \\({e(hh['detail'])}\\)"
     else:
-        base_link = "базе"
+        hh_line = f"HH API: ❌ {e(hh['code'])} — {e(hh['detail'])}"
 
-    if hh_new == 0 and li_new == 0:
-        text = (
-            f"📊 *Статус* — {time_str}\n"
-            f"Новых вакансий нет\\.\n"
-            f"В {base_link}: *{total_str}* вак\\. \\| "
-            f"LinkedIn: {li_status}"
-        )
+    # ── Gmail / LinkedIn строки
+    if gmail["ok"]:
+        gmail_line = "Gmail token: ✅"
+        li_n = gmail.get("linkedin_count")
+        if li_n is None:
+            li_line = f"LinkedIn alerts \\(48ч\\): ⚠️ {e(gmail.get('li_error', 'ошибка поиска'))}"
+        elif li_n == 0:
+            li_line = "LinkedIn alerts \\(48ч\\): ⚠️ 0 писем \\(проверь подписку/спам\\)"
+        else:
+            li_line = f"LinkedIn alerts \\(48ч\\): ✅ {li_n} писем"
     else:
-        text = (
-            f"📊 *Статус* — {time_str}\n"
-            f"HH\\.kz: \\+{hh_str} \\| LinkedIn: \\+{li_str}\n"
-            f"Всего в {base_link}: *{total_str}* вак\\. \\| "
-            f"LinkedIn API: {li_status}"
-        )
+        gmail_line = f"Gmail token: ❌ {e(gmail['detail'])}"
+        li_line = "LinkedIn alerts \\(48ч\\): ⏭ пропущено"
 
+    # ── Sheet строка
+    sheet_line = f"Таблица: *{e(str(total))}* вак\\., последняя {e(last_date)}"
+
+    # ── Заголовок зависит от наличия проблем
+    has_problem = (not hh["ok"]) or (not gmail["ok"]) or (gmail.get("linkedin_count") == 0)
+    header = "⚠️ *Статус — есть проблемы*" if has_problem else "📊 *Статус*"
+
+    text = (
+        f"{header} — {now_str}\n"
+        f"{hh_line}\n"
+        f"{gmail_line}\n"
+        f"{li_line}\n"
+        f"{sheet_line}\n"
+        f"📋 {base_link}"
+    )
     _tg_send(text)
 
 # ─── Основная функция ─────────────────────────────────────────────────────────
@@ -767,11 +914,23 @@ def main():
     sh, ws = get_sheet(gc)
     sheet_url = f"https://docs.google.com/spreadsheets/d/{sh.id}"
 
-    # ── Режим только статуса ──────────────────────────────────────
+    # ── Режим только статуса (health-check) ──────────────────────
     if STATUS_ONLY:
         total = len(ws.get_all_values()) - 1
         print(f"  Всего строк: {total}")
-        status_telegram(total, 0, 0, True, sheet_url)
+
+        print("  Пробую HH API...")
+        hh = _probe_hh()
+        print(f"    HH: {hh}")
+
+        print("  Проверяю Gmail-токен и LinkedIn-алёрты...")
+        gmail = _probe_gmail(creds)
+        print(f"    Gmail: {gmail}")
+
+        last_date = _last_sheet_date(ws)
+        print(f"  Последняя дата в таблице: {last_date}")
+
+        status_telegram(total, sheet_url, hh, gmail, last_date)
         print(f"{'─'*58}\n")
         return
 
