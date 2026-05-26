@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 
 import requests
 from bs4 import BeautifulSoup
@@ -493,12 +493,14 @@ def fetch_hh(existing_ids: set) -> list:
                         salary_text = _hh_card_field(card, r"^vacancy-serp__compensation$|^serp-item__compensation$")
                         salary = parse_salary_text(salary_text)
 
-                        existing_ids.add(jid)
-
+                        # ВАЖНО: добавляем в seen_ids ТОЛЬКО если вакансия прошла фильтр.
+                        # Иначе при ослаблении фильтров ранее отсечённые вакансии
+                        # никогда не вернутся — баг с «застрявшими» ID
+                        # (см. кейс hh_133460509: BI / Data Analyst, Halyk).
                         if not is_relevant(title, company, "", location):
                             continue
-                        if salary_too_low(salary):
-                            continue
+
+                        existing_ids.add(jid)
 
                         new_rows.append({
                             "priority": city_priority(location),
@@ -717,7 +719,8 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
             continue
         if not is_relevant(job["title"], job["company"], "", job["location"]):
             filtered_out += 1
-            existing_ids.add(jid)
+            # Не пишем в seen_ids — чтобы при ослаблении фильтров
+            # вакансия могла вернуться (см. аналогичный фикс в fetch_hh)
             continue
         existing_ids.add(jid)
         new_rows.append({
@@ -744,20 +747,42 @@ def _tg_escape(text: str) -> str:
 
 
 def _tg_send(text: str):
-    """Отправляет сообщение в Telegram."""
+    """
+    Отправляет сообщение в Telegram. При ошибке 400 (обычно — MarkdownV2
+    парсер споткнулся о нестандартный символ в названии/компании) делает
+    fallback на plain text без parse_mode, чтобы уведомление точно дошло.
+    Раньше падали из-за конструкций вроде `__` (пустая company обрамляется
+    одиночными `_` → две `_` подряд → Telegram читает как underline без
+    закрытия) — теперь даже если такое случится, юзер всё равно получит
+    сообщение, просто без курсива/ссылок.
+    """
+    api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={
+        resp = requests.post(api, json={
+            "chat_id":                  TELEGRAM_CHAT_ID,
+            "text":                     text,
+            "parse_mode":               "MarkdownV2",
+            "disable_web_page_preview": True,
+        }, timeout=10)
+        if resp.status_code == 200:
+            return
+
+        print(f"  ⚠️  Telegram {resp.status_code}: {resp.text[:200]}")
+
+        # Fallback: 400 = парсер MarkdownV2 не справился с разметкой.
+        # Раздеваем текст до plain (убираем экранирование `\X` → `X`)
+        # и шлём без parse_mode.
+        if resp.status_code == 400:
+            plain = re.sub(r"\\(.)", r"\1", text)
+            resp2 = requests.post(api, json={
                 "chat_id":                  TELEGRAM_CHAT_ID,
-                "text":                     text,
-                "parse_mode":               "MarkdownV2",
+                "text":                     plain,
                 "disable_web_page_preview": True,
-            },
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            print(f"  ⚠️  Telegram {resp.status_code}: {resp.text[:200]}")
+            }, timeout=10)
+            if resp2.status_code == 200:
+                print("  ✅  Telegram fallback (plain text) — успешно")
+            else:
+                print(f"  ⚠️  Telegram fallback тоже упал: {resp2.status_code}: {resp2.text[:200]}")
     except Exception as e:
         print(f"  ⚠️  Telegram: {e}")
 
@@ -858,7 +883,8 @@ def status_telegram(total: int, sheet_url: str, hh: dict, gmail: dict, last_date
         return
 
     e = _tg_escape
-    now_str = e(datetime.now().strftime("%d.%m %H:%M"))
+    ALMATY_TZ = timezone(timedelta(hours=5))
+    now_str = e(datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M"))
     base_link = f"[таблице]({sheet_url})" if sheet_url else "таблице"
 
     # ── HH строка
