@@ -57,14 +57,18 @@ SEARCH_QUERIES = [
     "Tableau аналитик",
     "Qlik аналитик",
     "Looker аналитик",
+    "BI Developer",
 ]
 
 # ─── Регионы HH.kz ───────────────────────────────────────────────────────────
-# remote_only=False → все форматы (для КЗ, где Ерке живёт)
-# remote_only=True  → только удалёнка (для зарубежных регионов)
+# remote_only=False → все форматы (офис + удалёнка)
+# remote_only=True  → только удалёнка
+# Алматы: офис + удалёнка; остальной КЗ (Астана и т.д.): только удалёнка.
+# Дубли между двумя KZ-запросами отсекаются через existing_ids внутри run'а.
 
 HH_AREAS = [
-    {"id": 40,   "name": "Казахстан",   "priority": 1, "remote_only": False},
+    {"id": 160,  "name": "Алматы",      "priority": 1, "remote_only": False},
+    {"id": 40,   "name": "Казахстан",   "priority": 1, "remote_only": True},
     {"id": 97,   "name": "Узбекистан",  "priority": 4, "remote_only": True},
     {"id": 28,   "name": "Грузия",      "priority": 5, "remote_only": True},
     {"id": 1563, "name": "Кипр",        "priority": 6, "remote_only": True},
@@ -280,14 +284,23 @@ def _format_header(sh, ws):
 # ─── Seen IDs ─────────────────────────────────────────────────────────────────
 
 def load_seen_ids(ws) -> set:
-    """Загружаем ID из локального кэша + из колонки K таблицы."""
+    """
+    Загружаем ID из локального кэша + из скрытой колонки J таблицы
+    (там бот хранит hh_XXXXXXX / id вакансии — см. append в fetch_hh/
+    fetch_linkedin_from_gmail). ВАЖНО: раньше тут было ws.col_values(12)
+    (колонка L), что после ручной перестройки листа Ерке стало указывать
+    на "Собеседование с HR" (Да/Нет) вместо реального ID — из-за этого
+    GitHub Actions (где seen_ids.json гитигнорится и не существует)
+    не видел вообще никаких "уже добавленных" вакансий и закидывал их
+    повторно после любой ручной чистки таблицы.
+    """
     ids = set()
     if os.path.exists(IDS_FILE):
         with open(IDS_FILE) as f:
             ids.update(json.load(f))
     try:
-        col_k = ws.col_values(12)
-        ids.update(v for v in col_k[1:] if v)
+        col_j = ws.col_values(10)
+        ids.update(v for v in col_j[1:] if v)
     except Exception:
         pass
     return ids
