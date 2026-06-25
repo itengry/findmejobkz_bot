@@ -71,17 +71,14 @@ SEARCH_QUERIES = [
 # ─── Регионы HH.kz ───────────────────────────────────────────────────────────
 # remote_only=False → все форматы (офис + удалёнка)
 # remote_only=True  → только удалёнка
-# Алматы: офис + удалёнка; остальной КЗ (Астана и т.д.): только удалёнка.
-# Дубли между двумя KZ-запросами отсекаются через existing_ids внутри run'а.
+# Алматы: офис + удалёнка. Остальные страны/города — только удалёнка.
 
 HH_AREAS = [
-    {"id": 160,  "name": "Алматы",      "priority": 1, "remote_only": False},
-    {"id": 40,   "name": "Казахстан",   "priority": 1, "remote_only": True},
-    {"id": 97,   "name": "Узбекистан",  "priority": 4, "remote_only": True},
-    {"id": 28,   "name": "Грузия",      "priority": 5, "remote_only": True},
-    {"id": 1563, "name": "Кипр",        "priority": 6, "remote_only": True},
-    {"id": 1242, "name": "Испания",     "priority": 6, "remote_only": True},
-    {"id": 1041, "name": "Сербия",      "priority": 6, "remote_only": True},
+    {"id": 160,  "name": "Алматы",  "priority": 1, "remote_only": False},
+    {"id": 28,   "name": "Грузия",  "priority": 5, "remote_only": True},
+    {"id": 1563, "name": "Кипр",    "priority": 6, "remote_only": True},
+    {"id": 1041, "name": "Сербия",  "priority": 6, "remote_only": True},
+    {"id": 74,   "name": "Польша",  "priority": 6, "remote_only": True},
 ]
 
 # ─── Приоритет городов ────────────────────────────────────────────────────────
@@ -90,15 +87,15 @@ def city_priority(location: str) -> int:
     loc = location.lower()
     if "алматы" in loc or "almaty" in loc:
         return 1
-    if "астана" in loc or "astana" in loc or "нур-султан" in loc:
-        return 2
-    if any(x in loc for x in ["казахстан", "kazakhstan"]):
-        return 3
-    if any(x in loc for x in ["узбекистан", "ташкент", "tashkent"]):
-        return 4
-    if any(x in loc for x in ["грузия", "тбилиси", "tbilisi", "georgia"]):
+    if "грузия" in loc or "тбилиси" in loc or "tbilisi" in loc or "georgia" in loc:
         return 5
-    return 6
+    if "кипр" in loc or "cyprus" in loc:
+        return 6
+    if "сербия" in loc or "serbia" in loc or "белград" in loc or "belgrade" in loc:
+        return 6
+    if "польша" in loc or "poland" in loc:
+        return 6
+    return 7
 
 # ─── Allowlist: в заголовке ОБЯЗАН быть хотя бы один из этих паттернов ───────
 
@@ -151,23 +148,79 @@ EXCLUDE_LOCATIONS = [
     "саратов", "тюмень",
 ]
 
-# ─── Исключить iGaming ────────────────────────────────────────────────────────
-
-IGAMING_KEYWORDS = [
-    "casino", "казино", "gambling", "igaming", "i-gaming",
-    "betting", "ставки", "букмекер", "bookie", "sportsbook",
-    "slots", "poker", "покер", "лотере", "lottery",
-    "1xbet", "mostbet", "betmaster", "betwinner", "melbet",
-    "pin-up", "pinup", "1win", "fаvbet", "favbet",
-]
-
 # ─── Колонки таблицы ──────────────────────────────────────────────────────────
+# Статус не пишем — Ерке ведёт его сама через свои колонки "Отлик"/
+# "Собеседование с HR"/"Тех. задание"/"Результат".
 
 HEADERS = [
     "📅 Дата", "🌐 Источник", "💼 Должность", "🏢 Компания",
-    "📍 Локация", "🔄 Формат", "💰 Зарплата", "🔖 Статус",
-    "📨 Дата отклика", "📝 Заметки", "🔗 Ссылка", "_id",
+    "📍 Локация", "🔄 Формат", "💰 Зарплата", "📨 Дата отклика",
+    "🔗 Ссылка", "🔗 Ссылка", "📝 Заметки",
 ]
+
+# ─── Карта колонок (по заголовкам, а не по жёстким позициям A-L) ─────────────
+# Раньше код был жёстко привязан к буквам A-L. После того как Ерке вручную
+# перестроила лист (добавила "Отлик"/"Собеседование с HR"/"Тех. задание"/
+# "Результат", убрала "Статус"), жёсткие позиции стали врать: бот писал
+# ссылку в колонку статуса отклика, id — в колонку "Собеседование с HR" и
+# т.д. Теперь нужные колонки ищутся по тексту заголовка в живом листе.
+# "🔗 Ссылка" встречается дважды: первая — обычная ссылка на вакансию,
+# вторая (по договорённости с Ерке) — скрытый _id (hh_XXXXXXX/li_XXXXXXX).
+
+REQUIRED_COLUMNS = {
+    "date":     "📅 Дата",
+    "source":   "🌐 Источник",
+    "title":    "💼 Должность",
+    "company":  "🏢 Компания",
+    "location": "📍 Локация",
+    "format":   "🔄 Формат",
+    "salary":   "💰 Зарплата",
+}
+
+
+def get_column_map(ws) -> dict:
+    """Возвращает 1-индексные (как в gspread) номера нужных колонок по заголовкам."""
+    header_row = ws.row_values(1)
+
+    def find(text, occurrence=1):
+        seen = 0
+        for i, h in enumerate(header_row):
+            if h.strip() == text:
+                seen += 1
+                if seen == occurrence:
+                    return i + 1
+        return None
+
+    cmap = {key: find(text) for key, text in REQUIRED_COLUMNS.items()}
+    cmap["link"] = find("🔗 Ссылка", 1)
+    cmap["id"]   = find("🔗 Ссылка", 2)
+
+    missing = [k for k, v in cmap.items() if v is None]
+    if missing:
+        raise RuntimeError(
+            f"Не нашёл в шапке таблицы колонки: {missing}. "
+            f"Проверь заголовки листа «Вакансии» — структура изменилась "
+            f"(сейчас: {header_row})."
+        )
+    return cmap
+
+
+def build_row(cmap: dict, *, date, source, title, company, location,
+              fmt, salary, link, jid) -> list:
+    """Собирает строку под реальные позиции колонок; остальное остаётся пустым,
+    чтобы не задевать ручные колонки Ерке (Отлик/Собеседование с HR и т.п.)."""
+    width = max(cmap.values())
+    row = [""] * width
+    row[cmap["date"] - 1]     = date
+    row[cmap["source"] - 1]   = source
+    row[cmap["title"] - 1]    = title
+    row[cmap["company"] - 1] = company
+    row[cmap["location"] - 1] = location
+    row[cmap["format"] - 1]  = fmt
+    row[cmap["salary"] - 1]  = salary
+    row[cmap["link"] - 1]    = link
+    row[cmap["id"] - 1]      = jid
+    return row
 
 # ─── Пути к файлам ────────────────────────────────────────────────────────────
 
@@ -206,10 +259,6 @@ def is_relevant(title: str, company: str, snippet: str, location: str = "") -> b
 
     for kw in EXCLUDE_TITLE_KEYWORDS:
         if kw in title_l:
-            return False
-
-    for kw in IGAMING_KEYWORDS:
-        if kw in company_l or kw in snippet_l:
             return False
 
     return True
@@ -260,14 +309,16 @@ def get_sheet(gc):
             os.remove(IDS_FILE)
 
     if not ws.acell("A1").value:
-        ws.append_row(HEADERS[:11], value_input_option="RAW")
+        ws.append_row(HEADERS, value_input_option="RAW")
         ws.freeze(rows=1)
-        _format_header(sh, ws)
+        link_positions = [i for i, h in enumerate(HEADERS) if h == "🔗 Ссылка"]
+        id_col_0idx = link_positions[1] if len(link_positions) > 1 else link_positions[0]
+        _format_header(sh, ws, id_col_0idx)
 
     return sh, ws
 
 
-def _format_header(sh, ws):
+def _format_header(sh, ws, id_col_0idx: int):
     ws.format("A1:K1", {
         "backgroundColor": {"red": 0.13, "green": 0.16, "blue": 0.33},
         "textFormat": {
@@ -281,7 +332,7 @@ def _format_header(sh, ws):
         sh.batch_update({"requests": [{
             "updateDimensionProperties": {
                 "range": {"sheetId": ws.id, "dimension": "COLUMNS",
-                          "startIndex": 11, "endIndex": 12},
+                          "startIndex": id_col_0idx, "endIndex": id_col_0idx + 1},
                 "properties": {"hiddenByUser": True},
                 "fields": "hiddenByUser",
             }
@@ -289,29 +340,39 @@ def _format_header(sh, ws):
     except Exception:
         pass
 
-# ─── Seen IDs ─────────────────────────────────────────────────────────────────
+# ─── Seen IDs / ссылки ────────────────────────────────────────────────────────
 
-def load_seen_ids(ws) -> set:
+def load_seen_ids(ws, cmap: dict) -> set:
     """
-    Загружаем ID из локального кэша + из скрытой колонки J таблицы
-    (там бот хранит hh_XXXXXXX / id вакансии — см. append в fetch_hh/
-    fetch_linkedin_from_gmail). ВАЖНО: раньше тут было ws.col_values(12)
-    (колонка L), что после ручной перестройки листа Ерке стало указывать
-    на "Собеседование с HR" (Да/Нет) вместо реального ID — из-за этого
-    GitHub Actions (где seen_ids.json гитигнорится и не существует)
-    не видел вообще никаких "уже добавленных" вакансий и закидывал их
-    повторно после любой ручной чистки таблицы.
+    Загружаем ID из локального кэша + из скрытой колонки таблицы, которая
+    реально используется под _id (определяется динамически через cmap —
+    см. get_column_map). Раньше колонка была захардкожена (сначала L, потом
+    J), и после очередной ручной перестройки листа Ерке снова перестала
+    совпадать с тем, куда бот реально пишет id — отсюда был баг
+    "бот сошёл с ума" с повторным закидыванием вакансий.
     """
     ids = set()
     if os.path.exists(IDS_FILE):
         with open(IDS_FILE) as f:
             ids.update(json.load(f))
     try:
-        col_j = ws.col_values(10)
-        ids.update(v for v in col_j[1:] if v)
+        col_id = ws.col_values(cmap["id"])
+        ids.update(v for v in col_id[1:] if v)
     except Exception:
         pass
     return ids
+
+
+def load_seen_links(ws, cmap: dict) -> set:
+    """Доп. подстраховка от дублей: сверяем и по самой ссылке (колонка "link"),
+    на случай если вакансия была добавлена вручную без id в скрытой колонке."""
+    links = set()
+    try:
+        col_link = ws.col_values(cmap["link"])
+        links.update(v.split("?")[0] for v in col_link[1:] if v)
+    except Exception:
+        pass
+    return links
 
 
 def save_seen_ids(ids: set):
@@ -450,7 +511,7 @@ def _hh_card_field(card, qa_pattern: str) -> str:
     return el.get_text(strip=True) if el else ""
 
 
-def fetch_hh(existing_ids: set) -> list:
+def fetch_hh(existing_ids: set, existing_links: set, cmap: dict) -> list:
     new_rows = []
     today = datetime.now().strftime("%Y-%m-%d")
     logged_status_codes: set = set()
@@ -490,7 +551,7 @@ def fetch_hh(existing_ids: set) -> list:
                         if not m:
                             continue
                         jid = f"hh_{m.group(1)}"
-                        if jid in existing_ids:
+                        if jid in existing_ids or url_v in existing_links:
                             continue
 
                         title = a.get_text(strip=True)
@@ -522,15 +583,15 @@ def fetch_hh(existing_ids: set) -> list:
                             continue
 
                         existing_ids.add(jid)
+                        existing_links.add(url_v)
 
                         new_rows.append({
                             "priority": city_priority(location),
-                            "row": [
-                                today, "HH.kz", title, company, location,
-                                "", fmt_salary(salary),
-                                "🔵 Новая", "", "",
-                                url_v, jid,
-                            ]
+                            "row": build_row(
+                                cmap, date=today, source="HH.kz", title=title,
+                                company=company, location=location, fmt="",
+                                salary=fmt_salary(salary), link=url_v, jid=jid,
+                            )
                         })
 
                     time.sleep(0.5)
@@ -664,7 +725,7 @@ def _parse_linkedin_html(html: str) -> list:
     return jobs
 
 
-def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
+def fetch_linkedin_from_gmail(creds, existing_ids: set, existing_links: set, cmap: dict) -> list:
     """Читает LinkedIn job alert письма из Gmail напрямую через API."""
     try:
         service = build("gmail", "v1", credentials=creds)
@@ -735,7 +796,8 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
     already_seen = 0
     for job in raw_jobs:
         jid = job["id"]
-        if jid in existing_ids:
+        url = job["url"].split("?")[0]
+        if jid in existing_ids or url in existing_links:
             already_seen += 1
             continue
         if not is_relevant(job["title"], job["company"], "", job["location"]):
@@ -744,13 +806,14 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set) -> list:
             # вакансия могла вернуться (см. аналогичный фикс в fetch_hh)
             continue
         existing_ids.add(jid)
+        existing_links.add(url)
         new_rows.append({
             "priority": city_priority(job["location"]),
-            "row": [
-                today, "LinkedIn", job["title"], job["company"],
-                job["location"], "Удалённо", "",
-                "🔵 Новая", "", "", job["url"], jid,
-            ]
+            "row": build_row(
+                cmap, date=today, source="LinkedIn", title=job["title"],
+                company=job["company"], location=job["location"],
+                fmt="Удалённо", salary="", link=url, jid=jid,
+            )
         })
 
     print(f"    🔎 Диагностика LinkedIn: "
@@ -808,23 +871,29 @@ def _tg_send(text: str):
         print(f"  ⚠️  Telegram: {e}")
 
 
-def notify_telegram(new_rows: list):
+def notify_telegram(new_rows: list, cmap: dict):
     """Уведомление о новых вакансиях."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return
     if not new_rows:
         return
 
+    title_idx    = cmap["title"] - 1
+    company_idx  = cmap["company"] - 1
+    location_idx = cmap["location"] - 1
+    format_idx   = cmap["format"] - 1
+    link_idx     = cmap["link"] - 1
+
     lines = [f"🔍 *Новые вакансии для Ерке* — {len(new_rows)} шт\\.\n"]
     for row in new_rows[:10]:
         # Все текстовые поля обязательно экранируем — иначе одиночный
         # '_' или '(' в названии вакансии/локации валит весь Telegram-запрос.
-        title    = _tg_escape(row[2])
-        company  = _tg_escape(row[3])
-        location = _tg_escape(row[4])
-        fmt      = _tg_escape(row[5]) if row[5] else ""
+        title    = _tg_escape(row[title_idx])
+        company  = _tg_escape(row[company_idx])
+        location = _tg_escape(row[location_idx])
+        fmt      = _tg_escape(row[format_idx]) if row[format_idx] else ""
         # В URL внутри [...](URL) экранируем только закрывающую скобку
-        url      = (row[10] or "").replace(")", "\\)")
+        url      = (row[link_idx] or "").replace(")", "\\)")
         lines.append(
             f"💼 [{title}]({url})\n   _{company}_ · {location}" +
             (f" · {fmt}" if fmt else "")
@@ -982,18 +1051,21 @@ def main():
         return
 
     # ── Обычный поиск ─────────────────────────────────────────────
+    cmap = get_column_map(ws)
+
     print("  Загружаем список уже известных вакансий...")
-    existing_ids = load_seen_ids(ws)
-    print(f"  Уже в базе: {len(existing_ids)}")
+    existing_ids = load_seen_ids(ws, cmap)
+    existing_links = load_seen_links(ws, cmap)
+    print(f"  Уже в базе: {len(existing_ids)} (по id), {len(existing_links)} (по ссылке)")
 
     print("  Поиск на HH.kz...")
-    hh_rows = fetch_hh(existing_ids)
+    hh_rows = fetch_hh(existing_ids, existing_links, cmap)
     print(f"  HH.kz новых: {len(hh_rows)}")
 
     print("  LinkedIn (из Gmail)...")
     li_ok = True
     try:
-        li_rows = fetch_linkedin_from_gmail(creds, existing_ids)
+        li_rows = fetch_linkedin_from_gmail(creds, existing_ids, existing_links, cmap)
     except Exception as e:
         print(f"  ⚠️  LinkedIn ошибка: {e}")
         li_rows = []
@@ -1006,7 +1078,7 @@ def main():
     if all_new:
         ws.append_rows(all_new, value_input_option="USER_ENTERED")
         print(f"  ✅ Добавлено в таблицу: {len(all_new)}")
-        notify_telegram(all_new)
+        notify_telegram(all_new, cmap)
 
     save_seen_ids(existing_ids)
 
