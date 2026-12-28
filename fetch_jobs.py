@@ -157,7 +157,7 @@ BI_PATTERN = re.compile(r'\bBI\b', re.IGNORECASE)
 # данных". Теперь достаточно, чтобы в заголовке встретились И роль, И домен.
 _ROLE_RE = re.compile(r"\b(analysts?|analytics|аналитик\w*)\b", re.IGNORECASE | re.UNICODE)
 _DOMAIN_RE = re.compile(
-    r"\b(data|данн\w*|bi|power\s*bi|product|продукт\w*|"
+    r"\b(data|дата|данн\w*|bi|power\s*bi|product|продукт\w*|"
     r"tableau|qlik|looker|metabase|dax|dwh|etl|olap)\b",
     re.IGNORECASE | re.UNICODE,
 )
@@ -225,6 +225,7 @@ STRONG_ANCHORS = [
 SOFT_EXCLUDE = [
     "системный аналитик", "system analyst",
     "бизнес-аналитик", "бизнес аналитик", "business analyst",
+    "data scientist",  # гибрид "Data Analyst / Data Scientist" (2026-12-28)
 ]
 
 # ─── Blocklist: нерелевантные должности ───────────────────────────────────────
@@ -1240,7 +1241,18 @@ def main():
 
     print("  Подключение к Google...")
     gc, creds = authorize()
-    sh, ws = get_sheet(gc)
+    # Google Sheets изредка отвечает 5xx — из-за этого прогон падал целиком
+    # (17.12 и 25.12.2026). Ждём и пробуем ещё, остальные ошибки не глушим.
+    for attempt in range(4):
+        try:
+            sh, ws = get_sheet(gc)
+            break
+        except gspread.exceptions.APIError as e:
+            if e.response.status_code < 500 or attempt == 3:
+                raise
+            wait = 15 * 2 ** attempt
+            print(f"  ⚠️  Google Sheets {e.response.status_code}, повтор через {wait} с")
+            time.sleep(wait)
     sheet_url = f"https://docs.google.com/spreadsheets/d/{sh.id}"
 
     # ── Режим только статуса (health-check) ──────────────────────
