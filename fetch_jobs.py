@@ -31,17 +31,43 @@ RESET_SHEET   = "--reset"  in sys.argv
 STATUS_ONLY   = "--status" in sys.argv   # только статус-отчёт, без поиска
 
 # ─── Telegram уведомления ─────────────────────────────────────────────────────
-# Читаем из переменных окружения (GitHub Actions Secrets),
-# с запасным вариантом — прямые значения для локального запуска.
+# Только из переменных окружения. В GitHub Actions приходят из Secrets,
+# локально — из файла .env (он в .gitignore) или из export в терминале.
+# Хардкодить токен в этом файле нельзя: файл коммитится в репозиторий.
 
-TELEGRAM_BOT_TOKEN = os.environ.get(
-    "TELEGRAM_BOT_TOKEN",
-    "8503626867:AAEvmz32N8_lZqJcMrJ6OeHx0V8KoN9wA7c"
-)
-TELEGRAM_CHAT_ID = os.environ.get(
-    "TELEGRAM_CHAT_ID",
-    "-5094096054"
-)
+def _load_dotenv():
+    """
+    Простейший парсер .env, без зависимостей. Не перетирает уже заданные env.
+    Путь считаем от файла скрипта, а не от cwd: launchd запускает run.sh
+    с рабочей директорией `/`, и относительный путь ".env" не нашёлся бы.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+    except FileNotFoundError:
+        pass
+
+
+_load_dotenv()
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+    print(
+        "⚠️  TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы — "
+        "уведомления в Telegram отправляться не будут.\n"
+        "    Локально: создай .env рядом со скриптом:\n"
+        "        TELEGRAM_BOT_TOKEN=...\n"
+        "        TELEGRAM_CHAT_ID=...\n"
+        "    В GitHub Actions: Settings → Secrets and variables → Actions."
+    )
 
 # ─── Поисковые запросы ────────────────────────────────────────────────────────
 
@@ -66,6 +92,20 @@ SEARCH_QUERIES = [
     "BI-аналитик",
     "BI-разработчик",
     "Business Intelligence",
+    # Инженерные роли (добавлено 2026-12-25). Короткие запросы "DWH" / "ETL" /
+    # "dbt" берут любые формулировки, лишнее отсекает is_relevant.
+    "Analytics Engineer",
+    "DWH",
+    "ETL",
+    "SQL Developer",
+    "SQL разработчик",
+    "Fabric",
+    "dbt",
+    "Data Engineer",
+    "инженер данных",
+    "дата инженер",
+    "Data Quality",
+    "качество данных",
 ]
 
 # ─── Регионы HH.kz ───────────────────────────────────────────────────────────
@@ -108,6 +148,84 @@ REQUIRED_TITLE_ANY = [
 ]
 
 BI_PATTERN = re.compile(r'\bBI\b', re.IGNORECASE)
+
+# ─── Токенное совпадение (фикс «непрерывной подстроки») ───────────────────────
+# REQUIRED_TITLE_ANY ищет непрерывную подстроку, поэтому мимо проходили
+# заголовки, где нужные слова разделены: "Data / AI Analyst" (есть
+# "data analyst", но между словами "/ AI"), "Product аналитик" (смешанная
+# русско-английская форма), "Продуктовый аналитик", "Аналитик финансовых
+# данных". Теперь достаточно, чтобы в заголовке встретились И роль, И домен.
+_ROLE_RE = re.compile(r"\b(analysts?|analytics|аналитик\w*)\b", re.IGNORECASE | re.UNICODE)
+_DOMAIN_RE = re.compile(
+    r"\b(data|данн\w*|bi|power\s*bi|product|продукт\w*|"
+    r"tableau|qlik|looker|metabase|dax|dwh|etl|olap)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+
+# ─── Инженерные роли (добавлено 2026-12-25) ───────────────────────────────────
+# Высокий приоритет: Analytics / BI / DWH / SQL / ETL / Fabric.
+# Средний: dbt, Data Engineer, Data Quality.
+_ENG_ROLE_RE = re.compile(
+    r"\b(developer|engineer|architect|разработчик\w*|инженер\w*|программист\w*|архитектор\w*)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_ENG_HIGH_RE = re.compile(
+    r"\b(dwh|etl|elt|fabric|analytics\s+engineer|data\s*warehouse|хранилищ\w*\s+данных)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_ENG_MEDIUM_RE = re.compile(
+    r"\b(dbt|data[\s-]+engineer|(?:дата|data)[\s-]*инженер\w*|инженер\w*\s+(?:по\s+)?данн\w*|"
+    r"data\s+quality|качеств\w*\s+данных)\b",
+    re.IGNORECASE | re.UNICODE,
+)
+_SQL_RE = re.compile(r"\b(pl/|t-)?sql\b", re.IGNORECASE)
+# SQL в скобках пишут и у обычных программистов: "Backend Developer (Java, SQL)".
+_GENERIC_DEV_RE = re.compile(
+    r"\b(back-?\s?end|front-?\s?end|full-?\s?stack|web|веб|php|java|javascript|"
+    r"golang|go|android|ios|delphi|node|react)\b|c#|\.net|c\+\+",
+    re.IGNORECASE | re.UNICODE,
+)
+
+
+def is_engineering_role(title: str) -> bool:
+    """DWH / ETL / SQL / Fabric / dbt / Data Engineer / Data Quality."""
+    if "hyperledger" in title.lower() or not _ENG_ROLE_RE.search(title):
+        return False
+    if _ENG_HIGH_RE.search(title) or _ENG_MEDIUM_RE.search(title):
+        return True
+    return bool(_SQL_RE.search(title)) and not _GENERIC_DEV_RE.search(title)
+
+
+def role_priority(title: str) -> int:
+    """1 — высокий приоритет, 2 — средний. Влияет только на порядок в выдаче."""
+    if BI_PATTERN.search(title) or _ENG_HIGH_RE.search(title) or _SQL_RE.search(title):
+        return 1
+    return 2 if _ENG_MEDIUM_RE.search(title) else 1
+
+
+# Явные «якоря»: если они есть в заголовке, вакансия почти наверняка нужная.
+# Используются в фиксе бага «стоп-слово перебивает совпадение» (см. is_relevant).
+# ВАЖНО: сюда нельзя добавлять голое "bi" — под него попадает застройщик
+# BI Group ("Агент по недвижимости ... (организация BI Group)").
+STRONG_ANCHORS = [
+    "bi analyst", "bi аналитик", "аналитик bi", "analyst bi",
+    "bi developer", "bi разработчик", "bi engineer",
+    "power bi", "data analyst", "аналитик данных",
+    "product analyst", "продуктовый аналитик", "аналитик продукта",
+    "analytics engineer", "tableau", "qlik", "looker", "metabase",
+]
+
+# Стоп-слова смежных «аналитических» профессий. Они законно встречаются
+# в названии отдела или в гибридном заголовке рядом с нужной ролью:
+#   "Middle BI Analyst отдела бизнес-аналитики"  ← это нужная вакансия
+#   "Data Business Analyst / Product Analyst"
+#   "Product Analyst (Системный Аналитик)"
+# Поэтому при наличии якоря они НЕ применяются. Все остальные стоп-слова
+# из EXCLUDE_TITLE_KEYWORDS работают всегда, включая bi group / bi education.
+SOFT_EXCLUDE = [
+    "системный аналитик", "system analyst",
+    "бизнес-аналитик", "бизнес аналитик", "business analyst",
+]
 
 # ─── Blocklist: нерелевантные должности ───────────────────────────────────────
 
@@ -249,6 +367,11 @@ def is_relevant(title: str, company: str, snippet: str, location: str = "") -> b
     has_required = (
         any(kw in title_l for kw in REQUIRED_TITLE_ANY)
         or bool(BI_PATTERN.search(title))
+        # Токенное совпадение: роль + домен в любом порядке и с чем угодно между.
+        # Условие только расширяет старое (через or), поэтому то, что проходило
+        # раньше, проходит и сейчас — регрессий по охвату быть не может.
+        or bool(_ROLE_RE.search(title) and _DOMAIN_RE.search(title))
+        or is_engineering_role(title)
     )
     if not has_required:
         return False
@@ -257,11 +380,43 @@ def is_relevant(title: str, company: str, snippet: str, location: str = "") -> b
         if kw in location_l:
             return False
 
+    has_anchor = any(a in title_l for a in STRONG_ANCHORS)
+
     for kw in EXCLUDE_TITLE_KEYWORDS:
-        if kw in title_l:
-            return False
+        if kw not in title_l:
+            continue
+        # При явном якоре смежные аналитические профессии не блокируют:
+        # "бизнес-аналитики" в названии отдела не делает BI Analyst нерелевантным.
+        if has_anchor and kw in SOFT_EXCLUDE:
+            continue
+        return False
 
     return True
+
+
+def why_rejected(title: str, location: str = "") -> str:
+    """
+    Человекочитаемая причина отсева — только для диагностики в логе.
+    Повторяет логику is_relevant, но вместо False возвращает объяснение.
+    """
+    title_l, location_l = title.lower(), location.lower()
+
+    if not (any(kw in title_l for kw in REQUIRED_TITLE_ANY)
+            or BI_PATTERN.search(title)
+            or (_ROLE_RE.search(title) and _DOMAIN_RE.search(title))
+            or is_engineering_role(title)):
+        return "нет связки «роль + домен» (аналитик + BI/данные/продукт или инженер + DWH/ETL/SQL)"
+
+    for kw in EXCLUDE_LOCATIONS:
+        if kw in location_l:
+            return f"локация: {kw}"
+
+    has_anchor = any(a in title_l for a in STRONG_ANCHORS)
+    for kw in EXCLUDE_TITLE_KEYWORDS:
+        if kw in title_l and not (has_anchor and kw in SOFT_EXCLUDE):
+            return f"стоп-слово: {kw}"
+
+    return "проходит"
 
 # ─── Google авторизация ───────────────────────────────────────────────────────
 
@@ -492,6 +647,13 @@ def fetch_hh(existing_ids: set, existing_links: set, cmap: dict) -> list:
     today = datetime.now().strftime("%Y-%m-%d")
     logged_status_codes: set = set()
 
+    # Диагностика: без неё «HH.kz новых: 0» неотличимо от «фильтр режет всё».
+    # У LinkedIn такие счётчики были, у HH — нет, поэтому вслепую было не понять,
+    # пустой рынок или слишком узкие условия. rejected_titles копим, чтобы
+    # глазами увидеть, что именно отсеялось.
+    stat = {"cards": 0, "already": 0, "filtered": 0}
+    rejected_titles: list = []
+
     for area in HH_AREAS:
         for query in SEARCH_QUERIES:
             for page in range(3):  # 3 страницы по 50 = до 150 на запрос
@@ -527,7 +689,9 @@ def fetch_hh(existing_ids: set, existing_links: set, cmap: dict) -> list:
                         if not m:
                             continue
                         jid = f"hh_{m.group(1)}"
+                        stat["cards"] += 1
                         if jid in existing_ids or url_v in existing_links:
+                            stat["already"] += 1
                             continue
 
                         title = a.get_text(strip=True)
@@ -556,13 +720,18 @@ def fetch_hh(existing_ids: set, existing_links: set, cmap: dict) -> list:
                         # никогда не вернутся — баг с «застрявшими» ID
                         # (см. кейс hh_133460509: BI / Data Analyst, Halyk).
                         if not is_relevant(title, company, "", location):
+                            stat["filtered"] += 1
+                            if len(rejected_titles) < 300:
+                                rejected_titles.append(
+                                    (why_rejected(title, location), title, location)
+                                )
                             continue
 
                         existing_ids.add(jid)
                         existing_links.add(url_v)
 
                         new_rows.append({
-                            "priority": city_priority(location),
+                            "priority": (city_priority(location), role_priority(title)),
                             "row": build_row(
                                 cmap, date=today, source="HH.kz", title=title,
                                 company=company, location=location, fmt="",
@@ -574,6 +743,23 @@ def fetch_hh(existing_ids: set, existing_links: set, cmap: dict) -> list:
 
                 except Exception as e:
                     print(f"    ⚠️  hh.kz ({query} / {area['name']} / стр.{page}): {e}")
+
+    print(
+        f"    🔎 Диагностика HH: карточек просмотрено={stat['cards']}, "
+        f"уже в базе={stat['already']}, отсеяно фильтром={stat['filtered']}, "
+        f"новых={len(new_rows)}"
+    )
+    if rejected_titles:
+        uniq = list(dict.fromkeys(rejected_titles))
+        by_reason: dict = {}
+        for reason, t, loc in uniq:
+            by_reason.setdefault(reason, []).append(f"{t} — {loc}" if loc else t)
+        print(f"    🔎 Отсеяно фильтром — {len(uniq)} уникальных, по причинам:")
+        for reason in sorted(by_reason, key=lambda r: -len(by_reason[r])):
+            items = by_reason[reason]
+            print(f"       ── {reason} ({len(items)}):")
+            for t in items:
+                print(f"          · {t}")
 
     new_rows.sort(key=lambda x: x["priority"])
     return [r["row"] for r in new_rows]
@@ -593,6 +779,18 @@ def _get_email_html(msg: dict) -> str:
                 return result
         return ""
     return _find_html(msg.get("payload", {}))
+
+
+def _linkedin_format(text: str) -> str:
+    """Формат работы из подписи LinkedIn; пусто, если он не указан."""
+    t = text.lower()
+    if "удал" in t or "remote" in t:
+        return "Удалённо"
+    if "гибрид" in t or "hybrid" in t:
+        return "Гибрид"
+    if "офис" in t or "on-site" in t or "onsite" in t:
+        return "Офис"
+    return ""
 
 
 def _parse_linkedin_html(html: str) -> list:
@@ -690,7 +888,22 @@ def _parse_linkedin_html(html: str) -> list:
                     break
             container = container.parent
 
+        # Карточка LinkedIn — одна ссылка с отдельными строками:
+        #   "Data Analyst" / "Компания · Алматы, Казахстан (Работа в офисе)" / бейджи.
+        # Раньше всё склеивалось в название, а формат всегда был «Удалённо».
+        fmt = ""
+        parts = [" ".join(x.split()) for x in anchor.stripped_strings]
+        if len(parts) >= 2 and " · " in parts[1]:
+            title = parts[0]
+            company, location = (x.strip() for x in parts[1].split(" · ", 1))
+            m_fmt = re.search(r"\s*\(([^()]*)\)\s*$", location)
+            if m_fmt:
+                fmt = _linkedin_format(m_fmt.group(1))
+                if fmt:
+                    location = location[:m_fmt.start()]
+
         jobs.append({
+            "format":   fmt,
             "id":       job_id,
             "title":    title,
             "company":  company,
@@ -784,11 +997,11 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set, existing_links: set, cma
         existing_ids.add(jid)
         existing_links.add(url)
         new_rows.append({
-            "priority": city_priority(job["location"]),
+            "priority": (city_priority(job["location"]), role_priority(job["title"])),
             "row": build_row(
                 cmap, date=today, source="LinkedIn", title=job["title"],
                 company=job["company"], location=job["location"],
-                fmt="Удалённо", salary="", link=url, jid=jid,
+                fmt=job["format"], salary="", link=url, jid=jid,
             )
         })
 
@@ -802,26 +1015,40 @@ def fetch_linkedin_from_gmail(creds, existing_ids: set, existing_links: set, cma
 # ─── Telegram уведомление ─────────────────────────────────────────────────────
 
 def _tg_escape(text: str) -> str:
-    """Экранирует спецсимволы для MarkdownV2."""
-    return re.sub(r"[_*\[\]()~`>#+=|{}.!-]", lambda m: "\\" + m.group(), text)
+    """
+    Экранирует текст для parse_mode="HTML".
+
+    Раньше здесь был MarkdownV2, и это была постояннаяboль: там нужно
+    экранировать 18 спецсимволов, а любая непарная `_`/`*` в названии
+    вакансии валит ВЕСЬ запрос с 400 — не одну строку, а всё сообщение.
+    Последний случай: у вакансий без компании шаблон `_{company}_`
+    схлопывался в `__`, Telegram читал это как открытие underline, не
+    находил закрытие и отдавал 400. Срабатывал фолбэк, и Ерке получала
+    сообщение сырым текстом со скобками и звёздочками.
+
+    В HTML экранировать нужно ровно три символа, и «незакрытых сущностей»
+    из пользовательского текста в принципе не возникает.
+    """
+    return (str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;"))
 
 
 def _tg_send(text: str):
     """
-    Отправляет сообщение в Telegram. При ошибке 400 (обычно — MarkdownV2
-    парсер споткнулся о нестандартный символ в названии/компании) делает
-    fallback на plain text без parse_mode, чтобы уведомление точно дошло.
-    Раньше падали из-за конструкций вроде `__` (пустая company обрамляется
-    одиночными `_` → две `_` подряд → Telegram читает как underline без
-    закрытия) — теперь даже если такое случится, юзер всё равно получит
-    сообщение, просто без курсива/ссылок.
+    Отправляет сообщение в Telegram в режиме HTML. Фолбэк на plain text
+    при 400 оставлен как страховка: если разметка всё-таки окажется битой,
+    уведомление дойдёт хотя бы без форматирования.
     """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
     api = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
         resp = requests.post(api, json={
             "chat_id":                  TELEGRAM_CHAT_ID,
             "text":                     text,
-            "parse_mode":               "MarkdownV2",
+            "parse_mode":               "HTML",
             "disable_web_page_preview": True,
         }, timeout=10)
         if resp.status_code == 200:
@@ -829,11 +1056,12 @@ def _tg_send(text: str):
 
         print(f"  ⚠️  Telegram {resp.status_code}: {resp.text[:200]}")
 
-        # Fallback: 400 = парсер MarkdownV2 не справился с разметкой.
-        # Раздеваем текст до plain (убираем экранирование `\X` → `X`)
-        # и шлём без parse_mode.
         if resp.status_code == 400:
-            plain = re.sub(r"\\(.)", r"\1", text)
+            # Снимаем теги и возвращаем HTML-сущности в обычные символы.
+            plain = re.sub(r"<[^>]+>", "", text)
+            plain = (plain.replace("&lt;", "<")
+                          .replace("&gt;", ">")
+                          .replace("&amp;", "&"))
             resp2 = requests.post(api, json={
                 "chat_id":                  TELEGRAM_CHAT_ID,
                 "text":                     plain,
@@ -860,22 +1088,31 @@ def notify_telegram(new_rows: list, cmap: dict):
     format_idx   = cmap["format"] - 1
     link_idx     = cmap["link"] - 1
 
-    lines = [f"🔍 *Новые вакансии для Ерке* — {len(new_rows)} шт\\.\n"]
+    lines = [f"🔍 <b>Новые вакансии для Ерке</b> — {len(new_rows)} шт.\n"]
     for row in new_rows[:10]:
-        # Все текстовые поля обязательно экранируем — иначе одиночный
-        # '_' или '(' в названии вакансии/локации валит весь Telegram-запрос.
         title    = _tg_escape(row[title_idx])
-        company  = _tg_escape(row[company_idx])
-        location = _tg_escape(row[location_idx])
-        fmt      = _tg_escape(row[format_idx]) if row[format_idx] else ""
-        # В URL внутри [...](URL) экранируем только закрывающую скобку
-        url      = (row[link_idx] or "").replace(")", "\\)")
-        lines.append(
-            f"💼 [{title}]({url})\n   _{company}_ · {location}" +
-            (f" · {fmt}" if fmt else "")
-        )
+        company  = _tg_escape(row[company_idx]).strip()
+        location = _tg_escape(row[location_idx]).strip()
+        fmt      = _tg_escape(row[format_idx]).strip() if row[format_idx] else ""
+        url      = _tg_escape(row[link_idx] or "")
+
+        # Вторую строку собираем из непустых кусков. Раньше компания всегда
+        # оборачивалась в курсив, и при пустом значении в сообщении оставался
+        # висячий разделитель (в MarkdownV2 — ещё и ломающий разметку `__`).
+        parts = []
+        if company:
+            parts.append(f"<i>{company}</i>")
+        if location:
+            parts.append(location)
+        if fmt:
+            parts.append(fmt)
+
+        line = f'💼 <a href="{url}">{title}</a>'
+        if parts:
+            line += "\n   " + " · ".join(parts)
+        lines.append(line)
     if len(new_rows) > 10:
-        lines.append(f"\n_\\.\\.\\. и ещё {_tg_escape(str(len(new_rows) - 10))}_")
+        lines.append(f"\n<i>... и ещё {len(new_rows) - 10}</i>")
 
     _tg_send("\n".join(lines))
 
@@ -951,11 +1188,11 @@ def status_telegram(total: int, sheet_url: str, hh: dict, gmail: dict, last_date
     e = _tg_escape
     ALMATY_TZ = timezone(timedelta(hours=5))
     now_str = e(datetime.now(ALMATY_TZ).strftime("%d.%m %H:%M"))
-    base_link = f"[таблице]({sheet_url})" if sheet_url else "таблице"
+    base_link = f'<a href="{e(sheet_url)}">таблице</a>' if sheet_url else "таблице"
 
     # ── HH строка
     if hh["ok"]:
-        hh_line = f"HH API: ✅ 200 \\({e(hh['detail'])}\\)"
+        hh_line = f"HH API: ✅ 200 ({e(hh['detail'])})"
     else:
         hh_line = f"HH API: ❌ {e(hh['code'])} — {e(hh['detail'])}"
 
@@ -964,21 +1201,21 @@ def status_telegram(total: int, sheet_url: str, hh: dict, gmail: dict, last_date
         gmail_line = "Gmail token: ✅"
         li_n = gmail.get("linkedin_count")
         if li_n is None:
-            li_line = f"LinkedIn alerts \\(48ч\\): ⚠️ {e(gmail.get('li_error', 'ошибка поиска'))}"
+            li_line = f"LinkedIn alerts (48ч): ⚠️ {e(gmail.get('li_error', 'ошибка поиска'))}"
         elif li_n == 0:
-            li_line = "LinkedIn alerts \\(48ч\\): ⚠️ 0 писем \\(проверь подписку/спам\\)"
+            li_line = "LinkedIn alerts (48ч): ⚠️ 0 писем (проверь подписку/спам)"
         else:
-            li_line = f"LinkedIn alerts \\(48ч\\): ✅ {li_n} писем"
+            li_line = f"LinkedIn alerts (48ч): ✅ {li_n} писем"
     else:
         gmail_line = f"Gmail token: ❌ {e(gmail['detail'])}"
-        li_line = "LinkedIn alerts \\(48ч\\): ⏭ пропущено"
+        li_line = "LinkedIn alerts (48ч): ⏭ пропущено"
 
     # ── Sheet строка
-    sheet_line = f"Таблица: *{e(str(total))}* вак\\., последняя {e(last_date)}"
+    sheet_line = f"Таблица: <b>{e(str(total))}</b> вак., последняя {e(last_date)}"
 
     # ── Заголовок зависит от наличия проблем
     has_problem = (not hh["ok"]) or (not gmail["ok"]) or (gmail.get("linkedin_count") == 0)
-    header = "⚠️ *Статус — есть проблемы*" if has_problem else "📊 *Статус*"
+    header = "⚠️ <b>Статус — есть проблемы</b>" if has_problem else "📊 <b>Статус</b>"
 
     text = (
         f"{header} — {now_str}\n"
